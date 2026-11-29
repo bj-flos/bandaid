@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 GAIA_DR3_VIZIER_CATALOG = "I/355/gaiadr3"
 GAIA_DR3_EPOCH = 2016.0
 
+# Field radius, in degrees, that a ``row_limit`` is quoted for (the Seestar S50's).
+ROW_LIMIT_REFERENCE_RADIUS_DEG = 0.74
+
 # VizieR servers tried in order. CDS first; then IDIA, which answers Gaia DR3
 # cones itself and sends CORS headers; then CfA, the last VizieR server before
 # the GAVO TAP service below, since its behaviour varies: on 2026-10-27 it
@@ -602,8 +605,8 @@ def query_field_catalog(
         Faintest G magnitude of contaminant stars; the catalog is filtered to
         ``Gmag <= contaminant_mag_limit``.
     row_limit : int, optional
-        Row limit for a cone of radius ``fov_rad``; scaled up with the cone
-        area when ``cone_margin`` is non-zero. Default 10000.
+        Row limit for a cone of radius `ROW_LIMIT_REFERENCE_RADIUS_DEG`; scaled
+        with the area of the queried cone. Default 10000.
 
     Returns
     -------
@@ -633,8 +636,8 @@ def query_field_catalog(
 
     The VizieR magnitude filter returns the same rows in the same order as an
     unfiltered query cut at the same G, but moves 3-4 times less data. The row
-    limit is scaled with the cone area so the per-area depth stays constant
-    when the cone is widened. Dense fields can legitimately truncate inside the
+    limit is scaled with the cone area so it means the same depth on the sky
+    for every field size and margin. Dense fields can legitimately truncate inside the
     contaminant range; that case only logs a warning, whereas truncation inside
     the target range is an error.
     """
@@ -643,7 +646,7 @@ def query_field_catalog(
         raise ValueError(msg)
 
     radius = fov_rad + cone_margin
-    scaled_limit = math.ceil(row_limit * (radius / fov_rad) ** 2)
+    scaled_limit = math.ceil(row_limit * (radius / ROW_LIMIT_REFERENCE_RADIUS_DEG) ** 2)
 
     radecs, mags = cached_gaia_radecs(
         center,
