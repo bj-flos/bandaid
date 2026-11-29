@@ -982,6 +982,24 @@ class TestQueryFieldCatalog:
         assert kwargs["limit"] == SCALED_ROW_LIMIT
         assert kwargs["limit"] == math.ceil(ROW_LIMIT * (1.14 / 0.74) ** 2)
 
+    @pytest.mark.parametrize("fov_rad", [0.37, 2.247], ids=["narrow", "wide"])
+    def test_limit_keeps_one_sky_density_for_every_field_size(
+        self, mocker, center, fov_rad
+    ):
+        """The base limit is rows per Seestar-sized cone, whatever the field."""
+        mock = self._patch(mocker, [10.0])
+        query_field_catalog(
+            center,
+            fov_rad,
+            cone_margin=CONE_MARGIN,
+            gaia_mag_limit=GAIA_LIMIT,
+            contaminant_mag_limit=CONTAMINANT_LIMIT,
+            row_limit=ROW_LIMIT,
+        )
+
+        expected = math.ceil(ROW_LIMIT * ((fov_rad + CONE_MARGIN) / 0.74) ** 2)
+        assert mock.call_args.kwargs["limit"] == expected
+
     def test_obs_epoch_forwarded(self, mocker, center):
         """obs_epoch is passed through to the cached query."""
         mock = self._patch(mocker, [10.0])
