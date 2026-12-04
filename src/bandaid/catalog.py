@@ -13,13 +13,16 @@ repeated calls with identical parameters are served from disk with no network
 access and no caching code of our own. Inspect the cache with
 ``Vizier.cache_location`` and clear it with ``Vizier.clear_cache()``.
 
-When a server times out or answers with an error, the query moves on to the
-next server in :data:`VIZIER_SERVERS`, and the failed answer is removed from
-astroquery's cache so a retry asks the server again. If every VizieR server
-fails, the GAVO Heidelberg TAP service is the last resort; its answers go
-through astroquery's cache too, in a separate ``_GavoTap`` directory next to
-the VizieR one that ``Vizier.clear_cache()`` does not touch, and a failed one
-is removed the same way.
+The archives are tried in order: the ESA Gaia TAP service at ESAC first (it
+serves the full DR3 ``gaia_source`` table and is the most reliable here), then
+the GAVO Heidelberg TAP service (``gaia.dr3lite``), then the VizieR mirrors in
+:data:`VIZIER_SERVERS` as a last resort, since those are frequently 404 or
+unreachable. When a server times out or answers with an error, the query moves
+on to the next one and the failed answer is removed from astroquery's cache so
+a retry asks again. The TAP services' answers go through astroquery's cache
+too, each in its own ``_EsaTap`` / ``_GavoTap`` directory next to the VizieR
+one that ``Vizier.clear_cache()`` does not touch, and a failed one is removed
+the same way.
 
 In the browser kernel the per-server timeout is a single 70 s wall-clock cap
 rather than separate connect and read timeouts, and a request that passes it
@@ -69,23 +72,33 @@ logger = logging.getLogger(__name__)
 GAIA_DR3_VIZIER_CATALOG = "I/355/gaiadr3"
 GAIA_DR3_EPOCH = 2016.0
 
-# VizieR servers tried in order. CDS first; then IDIA, which answers Gaia DR3
-# cones itself and sends CORS headers; then CfA, the last VizieR server before
-# the GAVO TAP service below, since its behaviour varies: on 2026-10-27 it
-# answered HTTP 504 without CORS headers after about 60 s and a few hours
-# later HTTP 200 in about 6 s, and on 2026-10-20 it redirected to CDS. The
-# other mirrors hang or are gone.
+# First choice: the ESA Gaia TAP service at ESAC, which serves the full DR3
+# gaia_source table and is the most reliable archive here (the VizieR mirrors
+# below are frequently 404 or unreachable from observatory hosts). Its cone
+# must use CONTAINS -- the indexed spatial operator; DISTANCE scans the whole
+# table and the query times out. gaia_source carries the 2016.0-epoch
+# positions, and the ADQL renames its columns to the VizieR labels so the
+# result is handled exactly like a VizieR one.
+ESA_TAP_SYNC_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
+ESA_GAIA_TABLE = "gaiadr3.gaia_source"
+ESA_TAP_SERVER = "gea.esac.esa.int"
+# Second choice: the GAVO Heidelberg TAP service, outside CDS and VizieR. Its
+# gaia.dr3lite table has DR3 positions at the same 2016.0 epoch. Its small
+# table lets the cone use DISTANCE directly.
+GAVO_TAP_SYNC_URL = "https://dc.g-vo.org/tap/sync"
+GAVO_GAIA_TABLE = "gaia.dr3lite"
+GAVO_TAP_SERVER = "dc.g-vo.org"
+# Last resort: the VizieR mirrors, tried after the TAP services above because
+# they are frequently down. CDS first; then IDIA, which answers Gaia DR3 cones
+# itself and sends CORS headers; then CfA, whose behaviour varies: on
+# 2026-10-27 it answered HTTP 504 without CORS headers after about 60 s and a
+# few hours later HTTP 200 in about 6 s, and on 2026-10-20 it redirected to
+# CDS. The other mirrors hang or are gone.
 VIZIER_SERVERS = (
     "vizier.cds.unistra.fr",
     "vizier.idia.ac.za",
     "vizier.cfa.harvard.edu",
 )
-# Last resort when every VizieR server fails: the GAVO Heidelberg TAP service,
-# which is outside CDS and VizieR. Its gaia.dr3lite table has DR3 positions at
-# the same 2016.0 epoch.
-GAVO_TAP_SYNC_URL = "https://dc.g-vo.org/tap/sync"
-GAVO_GAIA_TABLE = "gaia.dr3lite"
-GAVO_TAP_SERVER = "dc.g-vo.org"
 # Seconds to wait to connect to a server, then for each read from it. A host
 # that is down is skipped after the first; a slow but healthy query gets the
 # second, which is astroquery's default, since CDS sends nothing until a cone
@@ -98,6 +111,10 @@ _DEC_COL = "DE_ICRS"
 _PMRA_COL = "pmRA"
 _PMDEC_COL = "pmDE"
 _MAG_COL = "Gmag"
+
+
+class _EsaTap(BaseQuery):
+    """astroquery client for the ESA Gaia TAP sync endpoint; exists for its cache."""
 
 
 class _GavoTap(BaseQuery):
@@ -431,11 +448,72 @@ def _query_gavo_tap(center, radius, *, limit, mag_limit):
     return _read_and_evict(GAVO_TAP_SERVER, gavo, response)
 
 
+def _query_esa_tap(center, radius, *, limit, mag_limit):
+    """
+    Run the Gaia cone search on the ESA Gaia TAP service at ESAC.
+
+    Parameters
+    ----------
+    center : astropy.coordinates.SkyCoord
+        Cone center.
+    radius : float
+        Cone radius in degrees.
+    limit : int
+        Maximum number of (brightest) sources to retrieve.
+    mag_limit : float or None
+        Faintest G magnitude to return, or ``None`` for no cut.
+
+    Returns
+    -------
+    astropy.table.Table or None
+        The sources, brightest first, with the VizieR column names, or
+        ``None`` for an empty field.
+
+    Notes
+    -----
+    Like `_query_gavo_tap`, but against ESA's full ``gaiadr3.gaia_source``
+    table. The cone uses ``CONTAINS(POINT, CIRCLE)`` rather than ``DISTANCE``:
+    only ``CONTAINS`` hits ESA's spatial index, while ``DISTANCE`` scans the
+    whole table and the query times out. The ADQL renames the columns to the
+    VizieR labels, so the result is handled exactly like a VizieR one, and the
+    answer is cached and evicted on failure the same way; see `_read_and_evict`.
+    """
+    ra = center.icrs.ra.deg
+    dec = center.icrs.dec.deg
+    mag_cut = "" if mag_limit is None else f" AND phot_g_mean_mag <= {mag_limit}"
+    # Every interpolated value is a number or a module constant.
+    query = (
+        f'SELECT TOP {limit} phot_g_mean_mag AS "{_MAG_COL}", '  # noqa: S608
+        f'ra AS "{_RA_COL}", dec AS "{_DEC_COL}", '
+        f'pmra AS "{_PMRA_COL}", pmdec AS "{_PMDEC_COL}" '
+        f"FROM {ESA_GAIA_TABLE} "
+        f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
+        f"CIRCLE('ICRS', {ra}, {dec}, {radius})){mag_cut} "
+        f"ORDER BY phot_g_mean_mag"
+    )
+    esa = _EsaTap()
+    response = esa._request(  # noqa: SLF001
+        "POST",
+        ESA_TAP_SYNC_URL,
+        data={
+            "REQUEST": "doQuery",
+            "LANG": "ADQL",
+            "FORMAT": "votable",
+            # Without MAXREC the service caps the answer at its own default
+            # instead of at TOP.
+            "MAXREC": limit,
+            "QUERY": query,
+        },
+        timeout=SERVER_TIMEOUT,
+    )
+    return _read_and_evict(ESA_TAP_SERVER, esa, response)
+
+
 def cached_gaia_radecs(
     center, fov, *, limit=10000, magnitude=True, obs_epoch=None, mag_limit=None
 ):
     """
-    Return Gaia DR3 RA/Dec (and magnitudes) in a field from VizieR or GAVO.
+    Return Gaia DR3 RA/Dec (and magnitudes) in a field from ESA, GAVO or VizieR.
 
     Drop-in replacement for ``twirl.gaia_radecs`` as used by the bandaid
     pipeline. The positions come from VizieR or, failing that, the GAVO TAP
@@ -503,8 +581,13 @@ def cached_gaia_radecs(
 
     radius = _fov_to_radius_deg(fov)
 
-    servers = [(server, partial(_query_vizier, server)) for server in VIZIER_SERVERS]
-    servers.append((GAVO_TAP_SERVER, _query_gavo_tap))
+    # ESA and GAVO TAP first (both reliable and fast); the VizieR mirrors,
+    # frequently 404 or unreachable, are the last resort.
+    servers = [
+        (ESA_TAP_SERVER, _query_esa_tap),
+        (GAVO_TAP_SERVER, _query_gavo_tap),
+    ]
+    servers += [(server, partial(_query_vizier, server)) for server in VIZIER_SERVERS]
     last_error = None
     for server, query in servers:
         try:
