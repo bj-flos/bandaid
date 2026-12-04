@@ -32,6 +32,7 @@ from astropy.time import Time
 
 from bandaid import catalog
 from bandaid.catalog import (
+    ESA_TAP_SYNC_URL,
     GAVO_TAP_SERVER,
     GAVO_TAP_SYNC_URL,
     SERVER_TIMEOUT,
@@ -106,8 +107,9 @@ BROWSER_ERROR_JSON = json.dumps(
     },
     separators=(",", ":"),
 )
-# The documented VizieR server order: CDS first, then IDIA, then CfA. The GAVO
-# TAP service is tried after all three (see ALL_SERVERS_TRIED).
+# The documented VizieR server order: CDS first, then IDIA, then CfA. The ESA
+# and GAVO TAP services are tried BEFORE these three now (see ALL_SERVERS_TRIED);
+# the VizieR mirrors are the last resort.
 SERVER_ORDER = ["vizier.cds.unistra.fr", "vizier.idia.ac.za", "vizier.cfa.harvard.edu"]
 # How a TAP service reports a failed query.
 TAP_ERROR_MESSAGE = "Field query: No such field known"
@@ -173,10 +175,10 @@ GAVO_MID_STREAM_ERROR_VOTABLE = GAVO_VOTABLE.replace(
     + b"</INFO>",
 )
 # Every server in the order tried, as the all-servers-failed message lists them:
-# the three VizieR servers, then GAVO.
+# ESA TAP, then GAVO TAP, then the three VizieR mirrors.
 ALL_SERVERS_TRIED = (
-    "tried vizier.cds.unistra.fr, vizier.idia.ac.za, vizier.cfa.harvard.edu, "
-    "dc.g-vo.org;"
+    "tried gea.esac.esa.int, dc.g-vo.org, vizier.cds.unistra.fr, "
+    "vizier.idia.ac.za, vizier.cfa.harvard.edu;"
 )
 # Arbitrary row limit used to assert it is forwarded to Vizier unchanged.
 ROW_LIMIT_PROBE = 1234
@@ -213,6 +215,27 @@ def fake_gavo(mocker, tmp_path, votable_response):
     )
     mocker.patch.object(catalog._GavoTap, "_last_query", create=True)  # noqa: SLF001
     request = mocker.patch.object(catalog._GavoTap, "_request")  # noqa: SLF001
+    request.side_effect = lambda *args, **kwargs: votable_response(GAVO_VOTABLE)
+    return request
+
+
+@pytest.fixture
+def fake_esa(mocker, tmp_path, votable_response):
+    """
+    Patch the ESA TAP client to answer with a VOTable; return its mock.
+
+    ESA and GAVO return the same VizieR-labelled columns, so the recorded GAVO
+    VOTable doubles as ESA's answer here. The mock has the same shape as the one
+    `fake_gavo` installs; set ``side_effect`` to script other answers.
+    """
+    mocker.patch.object(
+        catalog._EsaTap,  # noqa: SLF001
+        "cache_location",
+        new_callable=mocker.PropertyMock,
+        return_value=tmp_path,
+    )
+    mocker.patch.object(catalog._EsaTap, "_last_query", create=True)  # noqa: SLF001
+    request = mocker.patch.object(catalog._EsaTap, "_request")  # noqa: SLF001
     request.side_effect = lambda *args, **kwargs: votable_response(GAVO_VOTABLE)
     return request
 
@@ -491,6 +514,11 @@ def _gavo_cache_removal():
     return catalog._GavoTap._last_query.remove_cache_file  # noqa: SLF001
 
 
+def _esa_cache_removal():
+    # The class-level _last_query mock that fake_esa installs.
+    return catalog._EsaTap._last_query.remove_cache_file  # noqa: SLF001
+
+
 class TestServerFallback:
     """A failing server is skipped, and an error answer is kept out of the cache."""
 
@@ -586,16 +614,61 @@ class TestServerFallback:
         assert any(OUTAGE_MESSAGE in m for m in messages)
         assert not any("FileNotFoundError" in m for m in messages)
 
+    def test_esa_tap_is_tried_first(self, fake_esa, fake_gavo, fake_vizier, center):
+        """ESA's TAP service is queried first; a healthy answer stops there."""
+        radecs, mags = cached_gaia_radecs(
+            center, 0.2, limit=ROW_LIMIT_PROBE, magnitude=True
+        )
+
+        fake_esa.assert_called_once_with(
+            "POST",
+            ESA_TAP_SYNC_URL,
+            data={
+                "REQUEST": "doQuery",
+                "LANG": "ADQL",
+                "FORMAT": "votable",
+                # Without MAXREC the service caps the answer at its own default;
+                # the CONTAINS cone is the indexed form (DISTANCE scans all DR3).
+                "MAXREC": ROW_LIMIT_PROBE,
+                "QUERY": (
+                    f'SELECT TOP {ROW_LIMIT_PROBE} phot_g_mean_mag AS "Gmag", '  # noqa: S608
+                    'ra AS "RA_ICRS", dec AS "DE_ICRS", '
+                    'pmra AS "pmRA", pmdec AS "pmDE" FROM gaiadr3.gaia_source '
+                    "WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
+                    "CIRCLE('ICRS', 239.9, 25.9, 0.1)) ORDER BY phot_g_mean_mag"
+                ),
+            },
+            timeout=SERVER_TIMEOUT,
+        )
+        # A healthy ESA answer means neither GAVO nor any VizieR mirror is asked.
+        fake_gavo.assert_not_called()
+        fake_vizier.assert_not_called()
+        np.testing.assert_allclose(mags, GAVO_GMAG, rtol=1e-6)
+        np.testing.assert_array_equal(radecs, np.column_stack([GAVO_RA, GAVO_DEC]))
+
+    def test_esa_error_falls_through_and_is_evicted(
+        self, fake_esa, fake_gavo, center, tmp_path, votable_response
+    ):
+        """An ESA error answer is evicted and the query falls through to GAVO."""
+        fake_esa.side_effect = [votable_response(TAP_ERROR_VOTABLE, status_code=500)]
+
+        _radecs, mags = cached_gaia_radecs(center, 0.2)
+
+        fake_esa.assert_called_once()
+        fake_gavo.assert_called_once()
+        _esa_cache_removal().assert_called_once_with(tmp_path)
+        np.testing.assert_allclose(mags, GAVO_GMAG, rtol=1e-6)
+
     @pytest.mark.parametrize(
         ("mag_limit", "mag_cut"),
         [(17.5, " AND phot_g_mean_mag <= 17.5"), (None, "")],
         ids=["mag-limit", "no-mag-limit"],
     )
-    def test_gavo_tap_is_the_last_resort(
-        self, fake_vizier, fake_gavo, center, mag_limit, mag_cut
+    def test_gavo_tap_used_when_esa_is_down(
+        self, fake_esa, fake_vizier, fake_gavo, center, mag_limit, mag_cut
     ):
-        """With every VizieR server down, GAVO's TAP service answers the query."""
-        fake_vizier.return_value.query_region_async.side_effect = TimeoutError
+        """With ESA down, GAVO's TAP service answers before the VizieR mirrors."""
+        fake_esa.side_effect = TimeoutError
 
         radecs, mags = cached_gaia_radecs(
             center, 0.2, limit=ROW_LIMIT_PROBE, mag_limit=mag_limit
@@ -622,15 +695,17 @@ class TestServerFallback:
             },
             timeout=SERVER_TIMEOUT,
         )
+        # GAVO answers before the VizieR mirrors, so none of them is asked.
+        fake_vizier.assert_not_called()
         # Gmag is float32 in GAVO's answer.
         np.testing.assert_allclose(mags, GAVO_GMAG, rtol=1e-6)
         np.testing.assert_array_equal(radecs, np.column_stack([GAVO_RA, GAVO_DEC]))
         _gavo_cache_removal().assert_not_called()
 
     @pytest.mark.usefixtures("fake_gavo")
-    def test_gavo_tap_positions_are_propagated(self, fake_vizier, center):
+    def test_gavo_tap_positions_are_propagated(self, fake_esa, center):
         """obs_epoch moves GAVO's positions with its proper-motion columns."""
-        fake_vizier.return_value.query_region_async.side_effect = TimeoutError
+        fake_esa.side_effect = TimeoutError
         obs_epoch = Time("2024-06-01")
 
         radecs, _ = cached_gaia_radecs(center, 0.2, obs_epoch=obs_epoch)
@@ -648,10 +723,10 @@ class TestServerFallback:
         assert shift > PM_SHIFT_FLOOR_DEG
 
     def test_gavo_tap_empty_field_returns_shaped_empties(
-        self, fake_vizier, fake_gavo, center, votable_response
+        self, fake_esa, fake_gavo, center, votable_response
     ):
         """GAVO's healthy answer for an empty field is final and stays cached."""
-        fake_vizier.return_value.query_region_async.side_effect = TimeoutError
+        fake_esa.side_effect = TimeoutError
         fake_gavo.side_effect = [votable_response(GAVO_EMPTY_VOTABLE)]
 
         radecs, mags = cached_gaia_radecs(center, 0.2)
@@ -673,44 +748,51 @@ class TestServerFallback:
     )
     def test_failed_gavo_answer_is_evicted(
         self,
+        fake_esa,
         fake_vizier,
         fake_gavo,
         center,
         tmp_path,
+        caplog,
         votable_response,
         answer,
         status_code,
         error_text,
     ):
-        """A GAVO error is the final failure, and its answer leaves the cache."""
-        fake_vizier.return_value.query_region_async.side_effect = TimeoutError
+        """A GAVO error answer is logged and leaves the cache before fallthrough."""
+        fake_esa.side_effect = TimeoutError
         fake_gavo.side_effect = [votable_response(answer, status_code=status_code)]
+        fake_vizier.return_value.query_region_async.side_effect = TimeoutError
 
-        with pytest.raises(GaiaQueryError) as excinfo:
+        with (
+            caplog.at_level(logging.WARNING, logger="bandaid.catalog"),
+            pytest.raises(GaiaQueryError),
+        ):
             cached_gaia_radecs(center, 0.2)
 
-        message = str(excinfo.value)
-        assert ALL_SERVERS_TRIED in message
-        assert f"last error: GaiaQueryError: {GAVO_TAP_SERVER}" in message
-        assert error_text in message
         _gavo_cache_removal().assert_called_once_with(tmp_path)
+        assert any(
+            GAVO_TAP_SERVER in m.getMessage() and error_text in m.getMessage()
+            for m in caplog.records
+        )
 
     def test_all_servers_failing_raises_with_last_cause(
-        self, fake_vizier, fake_gavo, center, votable_response
+        self, fake_esa, fake_gavo, fake_vizier, center, votable_response
     ):
         """
         When every server fails, one error names them and carries the last cause.
 
-        The last server, GAVO, answers with a TAP error document and HTTP 500.
-        Its text must be in the message itself, since a CLI or browser user
-        sees only ``str(exc)``, and in the chained cause.
+        The last server tried, VizieR CfA, answers with an error VOTable. Its
+        text must be in the message itself, since a CLI or browser user sees
+        only ``str(exc)``, and in the chained cause.
         """
+        fake_esa.side_effect = TimeoutError("connect timed out")
+        fake_gavo.side_effect = TimeoutError("connect timed out")
         fake_vizier.return_value.query_region_async.side_effect = [
             TimeoutError("connect timed out"),
             TimeoutError("connect timed out"),
             votable_response(OUTAGE_VOTABLE),
         ]
-        fake_gavo.side_effect = [votable_response(TAP_ERROR_VOTABLE, status_code=500)]
 
         with pytest.raises(GaiaQueryError) as excinfo:
             cached_gaia_radecs(center, 0.2)
@@ -718,18 +800,18 @@ class TestServerFallback:
         assert _servers_tried(fake_vizier) == SERVER_ORDER
         message = str(excinfo.value)
         assert ALL_SERVERS_TRIED in message
-        assert f"last error: GaiaQueryError: {GAVO_TAP_SERVER}" in message
-        assert TAP_ERROR_MESSAGE in message
+        assert f"last error: GaiaQueryError: {SERVER_ORDER[-1]}" in message
+        assert OUTAGE_MESSAGE in message
         cause = excinfo.value.__cause__
         assert isinstance(cause, GaiaQueryError)
-        assert GAVO_TAP_SERVER in str(cause)
-        assert TAP_ERROR_MESSAGE in str(cause)
+        assert SERVER_ORDER[-1] in str(cause)
+        assert OUTAGE_MESSAGE in str(cause)
 
     @pytest.mark.parametrize(
         "js_error", [DOMException(), None], ids=["js-error-object", "json-stack"]
     )
     def test_browser_failure_is_reported_by_its_first_line(
-        self, fake_vizier, fake_gavo, center, caplog, js_error
+        self, fake_esa, fake_gavo, fake_vizier, center, caplog, js_error
     ):
         """
         A browser request failure is logged and reported without its JS stack.
@@ -739,10 +821,11 @@ class TestServerFallback:
         from the JavaScript error object when the exception hands it out, as
         pyjs's does, and from the JSON otherwise.
         """
+        fake_esa.side_effect = [JsGenericError(BROWSER_ERROR_JSON, js_error)]
+        fake_gavo.side_effect = [JsGenericError(BROWSER_ERROR_JSON, js_error)]
         fake_vizier.return_value.query_region_async.side_effect = [
             JsGenericError(BROWSER_ERROR_JSON, js_error) for _ in SERVER_ORDER
         ]
-        fake_gavo.side_effect = [JsGenericError(BROWSER_ERROR_JSON, js_error)]
 
         with (
             caplog.at_level(logging.WARNING, logger="bandaid.catalog"),
@@ -755,8 +838,8 @@ class TestServerFallback:
         assert message.endswith(f"last error: {expected}")
         assert "at Module" not in message
         warnings_logged = [r.getMessage() for r in caplog.records]
-        # One warning per VizieR server, then one for GAVO.
-        assert len(warnings_logged) == len(SERVER_ORDER) + 1
+        # One warning for ESA, one for GAVO, then one per VizieR server.
+        assert len(warnings_logged) == len(SERVER_ORDER) + 2
         for logged in warnings_logged:
             assert logged.endswith(f"failed, skipping it: {expected}")
             assert "at Module" not in logged
