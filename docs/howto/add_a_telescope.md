@@ -232,6 +232,19 @@ flagger in the package, as the Seestar's `seestar_core_replaced` is, add its
 name and `"module:attribute"` to the built-in table in `bandaid/instruments.py`;
 its module is then imported only when a profile naming it is used.
 
+A flagger can also build its state one frame at a time, for a caller that
+cannot hold the leading frames. Set `start`, a function of the batch's metadata
+that returns a builder, called once when a batch is prepared with
+`incremental_star_flags=True`. The builder is what `flag` receives as its
+state: `flag` hands it each frame, and uses what it has built once it has an
+answer. The builder needs two methods. `reflag(inputs)` is called by
+`reflag_stars` on a frame already flagged, with `inputs.raw` set to None; it
+returns one boolean array per channel, or None while the builder has no answer
+yet. `finish()` is called by `finish_star_flags` when the frames run out, and
+should answer from the frames seen, or log why it cannot. An exception from
+`start` stops the batch with `BatchPrepError`. See the
+[API reference](../reference/api.md#running-a-batch).
+
 ## Bundling it in the package
 
 Bundling makes the profile resolve by name for everyone. Work in a checkout of the

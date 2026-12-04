@@ -1172,6 +1172,62 @@ def test_core_replaced_flagger_wraps_core_replaced_flags():
     )
 
 
+def test_core_replaced_start_gives_a_builder_of_the_metadata_shape_and_ceiling():
+    """`CORE_REPLACED.start` starts a `StaticMapBuilder` from the metadata."""
+    height, width = 48, 64
+    builder = CORE_REPLACED.start(
+        {
+            "height": height,
+            "width": width,
+            "largest_usable_adu_value": SATURATED_ADU,
+        }
+    )
+    assert isinstance(builder, StaticMapBuilder)
+    assert builder._shape == (height, width)  # noqa: SLF001
+    assert builder._saturated_adu == SATURATED_ADU  # noqa: SLF001
+    assert builder.static_map is None
+
+
+def _flag_with_builder(builder, raw, centroids):
+    """Run the flagger on one frame with ``builder`` as its state."""
+    peak_count, bkgd_count = _gates(len(centroids))
+    inputs = StarFlagInputs(
+        raw=raw,
+        centroids=np.array(centroids),
+        bayer_masks=_bayer_masks("RGGB"),
+        peak_count=peak_count,
+        bkgd_count=bkgd_count,
+        metadata={"largest_usable_adu_value": SATURATED_ADU},
+    )
+    return CORE_REPLACED.flag(inputs, builder)
+
+
+def test_core_replaced_flagger_with_a_builder_flags_once_the_map_exists():
+    """
+    A star on a static pixel is flagged by the frame that completes the map.
+
+    The star sits on a constant-residual pixel, which no single frame can tell
+    from a real one. The 19th frame has no map yet; the 20th builds it and is
+    flagged with it.
+    """
+    frames = _static_frames(STATIC_MAP_FRAMES)
+    x, y = STATIC_PIXELS["large_offset"]
+    builder = StaticMapBuilder(SHAPE, saturated_adu=SATURATED_ADU)
+    flags = [_flag_with_builder(builder, frame, [(x, y)]) for frame in frames]
+    assert not any(flags[-2][ch][0] for ch in CHANNELS)
+    assert builder.static_map is not None
+    assert any(flags[-1][ch][0] for ch in CHANNELS)
+
+
+def test_core_replaced_flagger_with_a_builder_still_flags_exact_hits_early():
+    """The per-frame exact test flags a replaced core before the map exists."""
+    builder = StaticMapBuilder(SHAPE, saturated_adu=SATURATED_ADU)
+    raw = _plant(_frame(stars=[(20.0, 20.0)]), 20, 20)
+    flags = _flag_with_builder(builder, raw, [(20.0, 20.0)])
+    assert builder.static_map is None
+    _assert_flags(flags, {"TR": [True], "TG": [False], "TB": [False]})
+
+
 def test_core_replaced_flagger_reads_the_ceiling_from_the_metadata():
     """
     The flagger's saturation gate is the frame's ``largest_usable_adu_value``.

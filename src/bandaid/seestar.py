@@ -945,14 +945,19 @@ def _flag_core_replaced(inputs, state):
         The frame's raw data, centroids, Bayer masks, gate columns and
         metadata, whose ``"largest_usable_adu_value"`` is the saturation
         ceiling.
-    state : numpy.ndarray or None
-        The batch's static map from `static_replacement_map`, or None.
+    state : StaticMapBuilder, numpy.ndarray or None
+        The batch's `StaticMapBuilder`, which is given the frame and whose map
+        is used once built; or the static map from `static_replacement_map`;
+        or None.
 
     Returns
     -------
     dict of str to numpy.ndarray
         One length-N boolean array per channel, as from `core_replaced_flags`.
     """
+    if isinstance(state, StaticMapBuilder):
+        state.add(inputs.raw)
+        state = state.static_map
     return core_replaced_flags(
         inputs.raw,
         inputs.centroids,
@@ -961,6 +966,27 @@ def _flag_core_replaced(inputs, state):
         inputs.bkgd_count,
         saturated_adu=inputs.metadata["largest_usable_adu_value"],
         static_map=state,
+    )
+
+
+def _start_core_replaced(metadata):
+    """
+    Start a `StaticMapBuilder` for the star-flagger interface.
+
+    Parameters
+    ----------
+    metadata : mapping
+        The batch's frame metadata: ``"height"``, ``"width"`` and
+        ``"largest_usable_adu_value"``, the saturation ceiling.
+
+    Returns
+    -------
+    StaticMapBuilder
+        An empty builder for the batch's frames.
+    """
+    return StaticMapBuilder(
+        (metadata["height"], metadata["width"]),
+        saturated_adu=metadata["largest_usable_adu_value"],
     )
 
 
@@ -992,4 +1018,5 @@ CORE_REPLACED = StarFlagger(
     flag=_flag_core_replaced,
     prepare=_prepare_core_replaced,
     n_state_frames=STATIC_MAP_FRAMES,
+    start=_start_core_replaced,
 )

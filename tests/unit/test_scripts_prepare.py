@@ -332,6 +332,118 @@ class TestPrepareBatch:
         assert seen[0][0] is frames[0]
         assert seen[0][1] is frames[1]
 
+    def test_incremental_star_flags_store_each_flaggers_builder_by_name(self, mocker):
+        """``start`` runs once with the prep metadata; its builder is stored."""
+        prep_data = _patch_prep_with_shape(mocker)
+        seen = []
+        builder = object()
+
+        def start(metadata):
+            seen.append(metadata)
+            return builder
+
+        register_star_flagger(
+            "toy", StarFlagger(column="core_replaced", flag=_flag_nothing, start=start)
+        )
+        register_star_flagger(
+            "stateless", StarFlagger(column="other", flag=_flag_nothing)
+        )
+        instrument = make_profile(name="ToyScope", star_flaggers=("toy", "stateless"))
+
+        prep = scripts.prepare_batch(
+            "frame1.fits",
+            cnn=object(),
+            config=PhotometryConfig(instrument=instrument),
+            incremental_star_flags=True,
+        )
+
+        assert prep.star_flag_state == {"toy": builder}
+        assert seen == [prep_data.metadata]
+
+    def test_start_is_not_called_by_default(self, mocker):
+        """Without ``incremental_star_flags`` no flagger's ``start`` runs."""
+        _patch_prep_with_shape(mocker)
+        seen = []
+        register_star_flagger(
+            "toy",
+            StarFlagger(
+                column="core_replaced",
+                flag=_flag_nothing,
+                start=seen.append,
+            ),
+        )
+        instrument = make_profile(name="ToyScope", star_flaggers=("toy",))
+
+        prep = scripts.prepare_batch(
+            "frame1.fits", cnn=object(), config=PhotometryConfig(instrument=instrument)
+        )
+
+        assert seen == []
+        assert prep.star_flag_state == {}
+
+    def test_start_is_not_called_with_star_flags_off(self, mocker):
+        """With ``instrument_star_flags`` off nothing starts."""
+        _patch_prep_with_shape(mocker)
+        seen = []
+        register_star_flagger(
+            "toy",
+            StarFlagger(
+                column="core_replaced",
+                flag=_flag_nothing,
+                start=seen.append,
+            ),
+        )
+        instrument = make_profile(name="ToyScope", star_flaggers=("toy",))
+
+        prep = scripts.prepare_batch(
+            "frame1.fits",
+            cnn=object(),
+            config=PhotometryConfig(instrument=instrument, instrument_star_flags=False),
+            incremental_star_flags=True,
+        )
+
+        assert seen == []
+        assert prep.star_flag_state == {}
+
+    def test_failing_start_raises_batch_prep_error(self, mocker):
+        """A flagger whose ``start`` raises fails the batch, naming the flagger."""
+        _patch_prep_with_shape(mocker)
+        cause = KeyError("height")
+
+        def start(_metadata):
+            raise cause
+
+        register_star_flagger(
+            "toy", StarFlagger(column="core_replaced", flag=_flag_nothing, start=start)
+        )
+        instrument = make_profile(name="ToyScope", star_flaggers=("toy",))
+
+        with pytest.raises(
+            BatchPrepError, match="star flagger 'toy' failed to start"
+        ) as excinfo:
+            scripts.prepare_batch(
+                "frame1.fits",
+                cnn=object(),
+                config=PhotometryConfig(instrument=instrument),
+                incremental_star_flags=True,
+            )
+
+        assert excinfo.value.__cause__ is cause
+
+    def test_state_frames_with_incremental_star_flags_raise(self, mocker):
+        """Raw state frames and a streaming start cannot be combined, up front."""
+        patched = _patch_prep_with_shape(mocker)
+
+        with pytest.raises(ValueError, match="state_frames"):
+            scripts.prepare_batch(
+                "frame1.fits",
+                cnn=object(),
+                state_frames=[np.zeros(_STATE_SHAPE, dtype=np.uint16)],
+                incremental_star_flags=True,
+            )
+
+        patched.calibration_sequence.assert_not_called()
+
     def test_prepare_gets_the_prep_frames_metadata(self, mocker):
         """``prepare`` gets the metadata of the frame the batch is prepared from."""
         prep_data = _patch_prep_with_shape(mocker)

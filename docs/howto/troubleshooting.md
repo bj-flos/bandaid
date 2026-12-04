@@ -50,7 +50,9 @@ batch still finishes.
     ([observation time](../reference/instrument_profiles.md#observation-time)).
 - `skipped: NoUsableStarsError` — stars were detected but none survived the quality
     cuts, or none project at least `edge_margin_px` from an edge. Lower `min_snr`
-    or `edge_margin_px` ([tune a run](tune_a_run.md)).
+    or `edge_margin_px` ([tune a run](tune_a_run.md)). When stars were
+    measured, the QA manifest row keeps the frame's diagnostics, which usually
+    show why.
 - `skipped: CentroidPlaneError` — the per-frame offset plane fits its own stars
     worse than the instrument profile's `max_plane_rms_pix`. Raise it in the
     profile ([add a telescope](add_a_telescope.md#2-write-a-profile) says what

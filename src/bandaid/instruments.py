@@ -545,9 +545,11 @@ class StarFlagInputs:
 
     Attributes
     ----------
-    raw : numpy.ndarray
+    raw : numpy.ndarray or None
         The frame's pixel data exactly as read from the FITS file (the
         camera's integers), not the floating-point copy photometry runs on.
+        None when a builder's ``reflag`` is called from
+        `~bandaid.scripts.reflag_stars`, which has only the frame's tables.
     centroids : numpy.ndarray
         ``(N, 2)`` pixel ``x, y`` of the measured stars; row ``i`` is row ``i``
         of every channel table.
@@ -568,7 +570,7 @@ class StarFlagInputs:
         receives.
     """
 
-    raw: np.ndarray
+    raw: np.ndarray | None
     centroids: np.ndarray
     bayer_masks: Mapping
     peak_count: Mapping
@@ -611,12 +613,22 @@ class StarFlagger:
     n_state_frames : int
         How many raw frames, from the start of the batch, ``prepare`` wants;
         must be positive for ``prepare`` to be called. Default 0 (no state).
+    start : collections.abc.Callable or None
+        ``start(metadata) -> builder``: start a per-batch builder that is
+        filled one frame at a time, from the same metadata ``prepare`` gets.
+        Called once per batch, only when the batch asks for incremental star
+        flags. The builder is whatever ``flag`` accepts as its state, and it
+        has a ``reflag(inputs)`` method (per-channel flags, or None while it
+        has no answer) and a ``finish()`` method. An exception fails the
+        batch as `~bandaid.exceptions.BatchPrepError`. None (default) for a
+        flagger that has no builder.
     """
 
     column: str
     flag: Callable[[StarFlagInputs, object], Mapping]
     prepare: Callable[[Sequence[np.ndarray], Mapping], object] | None = None
     n_state_frames: int = 0
+    start: Callable[[Mapping], object] | None = None
 
 
 def register_star_flagger(name, flagger, *, replace=False):
@@ -739,6 +751,43 @@ def star_flaggers_for(profile):
     return flaggers
 
 
+def _combine_channel_flags(name, flags, n_stars):
+    """
+    Combine a star flagger's per-channel flags with OR.
+
+    Parameters
+    ----------
+    name : str
+        The flagger's name, for the error message.
+    flags : collections.abc.Mapping
+        Channel name to that channel's flags.
+    n_stars : int
+        The number of stars each channel must have an entry for.
+
+    Returns
+    -------
+    numpy.ndarray
+        The ``(n_stars,)`` boolean OR of the channels' flags.
+
+    Raises
+    ------
+    ValueError
+        If a channel's flags are not of shape ``(n_stars,)``.
+    """
+    combined = np.zeros(n_stars, dtype=bool)
+    for channel, channel_flags in flags.items():
+        channel_mask = np.asarray(channel_flags, dtype=bool)
+        if channel_mask.shape != (n_stars,):
+            msg = (
+                f"star flagger {name!r} returned flags of shape "
+                f"{channel_mask.shape} for channel {channel!r}; expected "
+                f"({n_stars},), one entry per star"
+            )
+            raise ValueError(msg)
+        combined |= channel_mask
+    return combined
+
+
 def apply_star_flags(by_filter_data, inputs, profile, *, state=None):
     """
     Run a profile's star flaggers on one frame and stamp their flags.
@@ -797,17 +846,7 @@ def apply_star_flags(by_filter_data, inputs, profile, *, state=None):
     n_stars = len(inputs.centroids)
     for name, flagger in flaggers:
         flags = flagger.flag(inputs, state.get(name))
-        combined = np.zeros(n_stars, dtype=bool)
-        for channel, channel_flags in flags.items():
-            channel_mask = np.asarray(channel_flags, dtype=bool)
-            if channel_mask.shape != (n_stars,):
-                msg = (
-                    f"star flagger {name!r} returned flags of shape "
-                    f"{channel_mask.shape} for channel {channel!r}; expected "
-                    f"({n_stars},), one entry per star"
-                )
-                raise ValueError(msg)
-            combined |= channel_mask
+        combined = _combine_channel_flags(name, flags, n_stars)
         for table in by_filter_data.values():
             table[flagger.column] = combined
             reject_flags = tuple(table.meta.get("reject_flags", ()))

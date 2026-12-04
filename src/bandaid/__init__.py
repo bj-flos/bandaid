@@ -97,6 +97,7 @@ from .scripts import (
     FrameOutcome,
     FrameResult,
     expand_frame_paths,
+    finish_star_flags,
     photometer_frames,
     prepare_batch,
     process_batch,
@@ -104,6 +105,7 @@ from .scripts import (
     qa_record_error,
     qa_record_ok,
     qa_record_skipped,
+    reflag_stars,
     write_qa_manifest,
 )
 from .writers import (

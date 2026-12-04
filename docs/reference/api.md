@@ -41,11 +41,80 @@ leaves out a frame whose shape differs from the batch's, but unlike
 leave out a frame from another instrument, and reads the frames even when
 `instrument_star_flags` is off.
 
+A caller that photometers frames as they arrive, and cannot keep the first
+frames in memory, can have the flagger build its state one frame at a time
+instead. Pass `incremental_star_flags=True` to `prepare_batch` (not together
+with `state_frames`, which raises `ValueError`). Each flagger that has a
+`start` then keeps a builder in `prep.star_flag_state`, and every frame
+`process_frame` handles that reaches the flagger is counted by it (a frame that
+fails its WCS solve is not). Each call counts, so a frame passed to
+`process_frame` a second time with the same `prep`, as a retry would, is counted
+twice and the list is built from fewer independent frames; once `process_frame`
+has returned for a frame, do not call it on that frame again. A builder belongs
+to one run, so make a new `prep` for the next. The Seestar's builder needs about
+16.5 MB, not 20 frames; how many frames build its list is in
+[Output files](outputs.md#seestar-core-replaced-stars).
+
+Until the list is built, the early frames are flagged without it. Keep the
+`FrameResult` and path of each of those frames that was photometered (a skipped
+frame has no tables to re-flag), and rewrite each one once `reflag_stars` returns
+True for it: the question is settled for that frame, and its tables now carry
+the flags. A False means a builder is still waiting for frames and nothing was
+changed. The QA record recomputed for a rewritten frame replaces its first one.
+A rewrite that leaves every star list empty raises `NoUsableStarsError`. `process_batch` does none of this: it neither holds nor
+rewrites frames, so it flags the early frames without the list.
+
+```python
+held = []  # (path, FrameResult) of frames written before the list was settled
+
+
+def rewrite_if_settled(path, result):
+    """Rewrite one held frame; return True when it need not be held any more."""
+    if not reflag_stars(result.by_filter, prep):
+        return False
+    try:
+        write_starlist_set(result.by_filter, path)
+    except NoUsableStarsError:
+        ...  # every list is now empty: remove the file, record a skip
+    else:
+        result.qa.update(
+            qa_record_ok(
+                result.file,
+                result.by_filter,
+                forced_targets=prep.forced_targets,
+                pointing_offset=result.pointing_offset,
+            )
+        )
+    return True
+
+
+settled = False
+for frame in frames:
+    result = process_frame(frame, prep, user_specific_metadata=metadata)
+    if not result.ok:
+        continue  # skipped: no tables to write, hold or re-flag
+    # ... write the frame's .star file to `path`, as without this path ...
+    if not settled:
+        held.append((path, result))
+        # The frame that builds the list already carries it, and is rewritten
+        # here once, unchanged.
+        held = [h for h in held if not rewrite_if_settled(*h)]
+        settled = not held
+
+finish_star_flags(prep)  # the frames ran out: let a builder answer from what it saw
+held = [h for h in held if not rewrite_if_settled(*h)]
+# Anything left in `held`: no list was built, and those frames stay as written.
+```
+
 ::: bandaid.photometer_frames
 
 ::: bandaid.prepare_batch
 
 ::: bandaid.process_batch
+
+::: bandaid.reflag_stars
+
+::: bandaid.finish_star_flags
 
 ::: bandaid.expand_frame_paths
 

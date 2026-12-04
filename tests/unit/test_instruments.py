@@ -609,6 +609,10 @@ class TestStarFlaggerRegistry:
         profile = make_profile(name="ToyScope", star_flaggers=("toy",))
         assert star_flaggers_for(profile) == (("toy", flagger),)
 
+    def test_start_defaults_to_none(self):
+        """A flagger without a streaming builder has no ``start``."""
+        assert StarFlagger(column="toy_flag", flag=_never).start is None
+
     def test_duplicate_name_raises(self):
         """Registering a name twice without ``replace=True`` raises."""
         register_star_flagger("toy", StarFlagger(column="toy_flag", flag=_never))

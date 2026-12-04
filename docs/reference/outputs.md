@@ -106,42 +106,79 @@ counts the flagged stars per frame, and `--no-instrument-flags` switches the
 flag off. `core_replaced` is not a `.star` field; it is a column of the
 in-memory tables.
 
+A caller that photometers frames as they arrive can have bandaid build the
+static list one frame at a time instead, without holding 20 frames (see
+[API reference](api.md#running-a-batch)). The list then comes from the first 20
+frames that reach the flagger, not the first 20 files: a file skipped before
+photometry does not count. Each pixel's difference from the neighbour mean is
+compared with its value in the first of those frames, and the pixel is on the
+list if at most a quarter of the frames (5 of 20, 3 of 15) differ from it by
+more than 7.5 ADU or 0.375 % of the sky, whichever is larger (taking the smaller
+of the first and current frame's sky of the pixel's Bayer phase, or, after
+scaling the frame to the first frame's sky, the first frame's). A pixel at or
+next to one at `largest_usable_adu_value` in more than a quarter of the frames
+is left out. The list is built at the 20th frame; the frames before it are
+flagged without it until the caller rewrites them. If the batch ends with 15 to
+19 frames, finishing the batch builds the list from them; with fewer than 15
+there is no list, and a WARNING says so (the desktop run's line stays INFO). The
+same diagonal-neighbour check applies. The list can differ from the desktop's
+by up to about 3 %: on six real batches it had 2544 pixels where the desktop's
+has 2551, 2534 where 2531, 3087 where 3087, 3550 where 3647 and 8661 where
+8660, and the batch whose desktop list is switched off was switched off here
+too.
+
+A first frame several times darker than the frames after it can make this list
+switch itself off. A unit that leaves no pedestal in its data, with a first
+frame of 100 ADU sky, is affected, in simulation, from a fivefold rise in sky over the first frame: chance pixels
+then pass the sky-scaled test in both the axis and the diagonal-neighbour
+counts, the diagonal check fails, and the whole list is discarded with the
+WARNING. No star is flagged wrongly; the stars the list would have caught keep
+the flags they had. A first frame of 25 ADU sky fails in the same
+simulation from a 1.25-fold rise, while with a 450 ADU pedestal in the data it
+never fails up to a 25-fold rise. The largest rise over 20 consecutive
+frames in five real runs was 1.43 times (T CrB, whose sky never falls below 325
+ADU), so under a very dark sky an ordinary change in sky can be enough, while a
+first frame that is not unusually dark is not affected; the desktop's list is
+kept in the same case.
+
 ## `qa_manifest.csv`
 
-One row per input frame, including skipped and failed frames (most diagnostics blank).
+One row per input frame, including skipped and failed frames. Most diagnostics
+are blank for a frame skipped or failed before it was measured; a frame skipped
+after that keeps them.
 Columns are `QA_MANIFEST_COLUMNS`, in this order.
 
-| Column                | Meaning                                                                                                                                                                                                                                                                 |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `file`                | Input frame.                                                                                                                                                                                                                                                            |
-| `status`              | `ok`, `skipped: <FrameError subclass>`, or `error: <exception type>`.                                                                                                                                                                                                   |
-| `n_detected`          | Stars detected in the frame.                                                                                                                                                                                                                                            |
-| `sky_median`          | Median sky background.                                                                                                                                                                                                                                                  |
-| `fwhm`                | Measured FWHM.                                                                                                                                                                                                                                                          |
-| `wcs_solved`          | `True` if a WCS solved, `False` on a plate-solve failure, blank if the frame failed earlier.                                                                                                                                                                            |
-| `pointing_offset_deg` | Degrees between the frame's header center and the batch center; blank if no header pointing could be compared.                                                                                                                                                          |
-| `wcs_pixscale`        | Solved plate scale in arcsec/pixel, including the scale of a solve rejected for its scale; blank if no WCS solved.                                                                                                                                                      |
-| `solve_offset_deg`    | Degrees between the solved center and the frame's own header center; blank if no WCS solved.                                                                                                                                                                            |
-| `n_good_stars`        | Stars surviving the quality cuts in the representative channel (`L4` if present, else the first filter). Not the row count of every filter.                                                                                                                             |
-| `n_snr20`             | Subset of `n_good_stars` with `snr >= 20`; blank without an `snr` column.                                                                                                                                                                                               |
-| `dropped_filters`     | Semicolon-joined filters omitted from the `.star` file because no star survived (for example `TR;TB`); empty if none.                                                                                                                                                   |
-| `n_centroid_drift`    | Stars with the `centroid_drift` flag set. Diagnostic only; no row is dropped.                                                                                                                                                                                           |
-| `n_drift_rejected`    | Subset of `n_centroid_drift` that also passes `good_star_mask`.                                                                                                                                                                                                         |
-| `n_forced_measured`   | Forced targets with a surviving measurement in the representative channel, matched by sky position; blank without forced targets.                                                                                                                                       |
-| `n_edge_dropped`      | Catalog stars dropped for lying within `edge_margin_px` of a frame edge, inside or outside the frame; blank if the frame failed before photometry.                                                                                                                      |
-| `g_cut`               | Batch Gaia G cut of the CNN class (same on every frame); blank when `model_faint_positions` is off.                                                                                                                                                                     |
-| `n_cnn_class`         | Stars keeping a CNN centroid (at or brighter than `g_cut`, plus usable forced targets); blank when the policy is off.                                                                                                                                                   |
-| `plane_fallback`      | `True` when fewer than `min_fit_stars` stars were usable, so no plane was fitted and every star used its CNN centroid; blank when the policy is off.                                                                                                                    |
-| `plane_n_used`        | Stars defining the offset plane after clipping; `0` on a fallback frame.                                                                                                                                                                                                |
-| `plane_n_clipped`     | Stars removed by the clip; `0` on a fallback frame.                                                                                                                                                                                                                     |
-| `plane_rms`           | Radial rms of the plane-fit residuals over the stars used, in pixels; blank without a plane.                                                                                                                                                                            |
-| `plane_dx_center`     | Plane x offset (CNN minus projected) at the frame center, in pixels.                                                                                                                                                                                                    |
-| `plane_dy_center`     | Plane y offset at the frame center, in pixels.                                                                                                                                                                                                                          |
-| `plane_dx_slope_x`    | Change in the plane's x offset from the center to the right edge, in pixels.                                                                                                                                                                                            |
-| `plane_dx_slope_y`    | Change in the plane's x offset from the center to the top edge, in pixels.                                                                                                                                                                                              |
-| `plane_dy_slope_x`    | Change in the plane's y offset from the center to the right edge, in pixels.                                                                                                                                                                                            |
-| `plane_dy_slope_y`    | Change in the plane's y offset from the center to the top edge, in pixels.                                                                                                                                                                                              |
-| `n_core_replaced`     | Rows of the frame flagged `core_replaced` by the instrument's star flagger and dropped from every filter (not a subset of `n_good_stars`); blank for a frame with no measured row: the flagger switched off or absent from the profile, or the frame skipped or failed. |
+| Column                | Meaning                                                                                                                                                                                                                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `file`                | Input frame.                                                                                                                                                                                                                                                                                   |
+| `status`              | `ok`, `skipped: <FrameError subclass>`, or `error: <exception type>`.                                                                                                                                                                                                                          |
+| `n_detected`          | Stars detected in the frame.                                                                                                                                                                                                                                                                   |
+| `sky_median`          | Median sky background.                                                                                                                                                                                                                                                                         |
+| `fwhm`                | Measured FWHM.                                                                                                                                                                                                                                                                                 |
+| `wcs_solved`          | `True` if a WCS solved, `False` on a plate-solve failure, blank if the frame failed earlier.                                                                                                                                                                                                   |
+| `pointing_offset_deg` | Degrees between the frame's header center and the batch center; blank if no header pointing could be compared.                                                                                                                                                                                 |
+| `wcs_pixscale`        | Solved plate scale in arcsec/pixel, including the scale of a solve rejected for its scale; blank if no WCS solved.                                                                                                                                                                             |
+| `solve_offset_deg`    | Degrees between the solved center and the frame's own header center; blank if no WCS solved.                                                                                                                                                                                                   |
+| `n_good_stars`        | Stars surviving the quality cuts in the representative channel (`L4` if present, else the first filter). Not the row count of every filter.                                                                                                                                                    |
+| `n_snr20`             | Subset of `n_good_stars` with `snr >= 20`; blank without an `snr` column.                                                                                                                                                                                                                      |
+| `dropped_filters`     | Semicolon-joined filters omitted from the `.star` file because no star survived (for example `TR;TB`); empty if none.                                                                                                                                                                          |
+| `n_centroid_drift`    | Stars with the `centroid_drift` flag set. Diagnostic only; no row is dropped.                                                                                                                                                                                                                  |
+| `n_drift_rejected`    | Subset of `n_centroid_drift` that also passes `good_star_mask`.                                                                                                                                                                                                                                |
+| `n_forced_measured`   | Forced targets with a surviving measurement in the representative channel, matched by sky position; blank without forced targets.                                                                                                                                                              |
+| `n_edge_dropped`      | Catalog stars dropped for lying within `edge_margin_px` of a frame edge, inside or outside the frame; blank if the frame failed before photometry.                                                                                                                                             |
+| `g_cut`               | Batch Gaia G cut of the CNN class (same on every frame); blank when `model_faint_positions` is off.                                                                                                                                                                                            |
+| `n_cnn_class`         | Stars keeping a CNN centroid (at or brighter than `g_cut`, plus usable forced targets); blank when the policy is off.                                                                                                                                                                          |
+| `plane_fallback`      | `True` when fewer than `min_fit_stars` stars were usable, so no plane was fitted and every star used its CNN centroid; blank when the policy is off.                                                                                                                                           |
+| `plane_n_used`        | Stars defining the offset plane after clipping; `0` on a fallback frame.                                                                                                                                                                                                                       |
+| `plane_n_clipped`     | Stars removed by the clip; `0` on a fallback frame.                                                                                                                                                                                                                                            |
+| `plane_rms`           | Radial rms of the plane-fit residuals over the stars used, in pixels; blank without a plane.                                                                                                                                                                                                   |
+| `plane_dx_center`     | Plane x offset (CNN minus projected) at the frame center, in pixels.                                                                                                                                                                                                                           |
+| `plane_dy_center`     | Plane y offset at the frame center, in pixels.                                                                                                                                                                                                                                                 |
+| `plane_dx_slope_x`    | Change in the plane's x offset from the center to the right edge, in pixels.                                                                                                                                                                                                                   |
+| `plane_dx_slope_y`    | Change in the plane's x offset from the center to the top edge, in pixels.                                                                                                                                                                                                                     |
+| `plane_dy_slope_x`    | Change in the plane's y offset from the center to the right edge, in pixels.                                                                                                                                                                                                                   |
+| `plane_dy_slope_y`    | Change in the plane's y offset from the center to the top edge, in pixels.                                                                                                                                                                                                                     |
+| `n_core_replaced`     | Rows of the frame flagged `core_replaced` by the instrument's star flagger and dropped from every filter (not a subset of `n_good_stars`); blank for a frame with no measured row: the flagger switched off or absent from the profile, or the frame failed or was skipped before measurement. |
 
 The `plane_*` columns are blank for a frame the centroid policy did not run on,
 except that `plane_rms` is filled for a frame skipped for its offset plane. A

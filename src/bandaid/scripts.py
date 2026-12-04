@@ -49,6 +49,8 @@ from .exceptions import (
 )
 from .image2sl_qt import generate_bayer_masks
 from .instruments import (
+    StarFlagInputs,
+    _combine_channel_flags,
     detect_instrument,
     resolve_config_instrument,
     star_flaggers_for,
@@ -827,9 +829,9 @@ def _active_star_flaggers(config, instrument):
     return star_flaggers_for(instrument)
 
 
-def _batch_star_flaggers(config, instrument):
+def _batch_star_flaggers(config, instrument, state_frames, incremental_star_flags):
     """
-    Resolve the batch's active star flaggers and log them once.
+    Check the star-flag arguments, resolve the active flaggers and log them once.
 
     Parameters
     ----------
@@ -837,11 +839,20 @@ def _batch_star_flaggers(config, instrument):
         The run's configuration.
     instrument : InstrumentProfile
         The batch's resolved instrument.
+    state_frames : collections.abc.Sequence of numpy.ndarray
+        The caller's ``state_frames``.
+    incremental_star_flags : bool
+        The caller's ``incremental_star_flags``.
 
     Returns
     -------
     tuple of (str, StarFlagger)
         As from `_active_star_flaggers`.
+
+    Raises
+    ------
+    ValueError
+        If ``state_frames`` is not empty and ``incremental_star_flags`` is true.
 
     Notes
     -----
@@ -849,6 +860,9 @@ def _batch_star_flaggers(config, instrument):
     from the bundled Seestar50 one for another camera. `_active_star_flaggers`
     raises `ValueError` for an unknown name when the switch is on.
     """
+    if incremental_star_flags and len(state_frames):
+        msg = "state_frames cannot be combined with incremental_star_flags"
+        raise ValueError(msg)
     flaggers = _active_star_flaggers(config, instrument)
     if flaggers:
         logger.info(
@@ -918,6 +932,42 @@ def _star_flag_state(flaggers, state_frames, shape, metadata):
             msg = f"star flagger {name!r} failed to build its state: {exc}"
             raise BatchPrepError(msg) from exc
     return state
+
+
+def _start_star_flag_builders(flaggers, metadata):
+    """
+    Start each star flagger's incremental builder.
+
+    Parameters
+    ----------
+    flaggers : tuple of (str, StarFlagger)
+        The batch's active flaggers, from `_active_star_flaggers`.
+    metadata : collections.abc.Mapping
+        The prep frame's metadata with the user's overrides applied, handed to
+        each ``start``.
+
+    Returns
+    -------
+    dict
+        Flagger name to the builder its ``start`` returned; flaggers without a
+        ``start`` are left out.
+
+    Raises
+    ------
+    BatchPrepError
+        If a flagger's ``start`` raises; the message names the flagger and
+        the original is chained as ``__cause__``.
+    """
+    builders = {}
+    for name, flagger in flaggers:
+        if flagger.start is None:
+            continue
+        try:
+            builders[name] = flagger.start(metadata)
+        except Exception as exc:
+            msg = f"star flagger {name!r} failed to start: {exc}"
+            raise BatchPrepError(msg) from exc
+    return builders
 
 
 def _load_state_frames(frames, prep, first_frame):
@@ -1008,6 +1058,7 @@ def prepare_batch(
     user_specific_metadata=None,
     state_frames=(),
     photometry_faint_mag_limit=None,
+    incremental_star_flags=False,
 ):
     """
     Compute the once-per-batch photometry inputs from the prep frame.
@@ -1082,6 +1133,12 @@ def prepare_batch(
         Replaces the resolved instrument's ``photometry_faint_mag_limit`` for
         this batch, on the instrument the returned `BatchPrep` carries. None
         (default) keeps the profile's value.
+    incremental_star_flags : bool, optional
+        If True, each active flagger with a ``start`` has its builder started
+        from the prep frame's metadata and stored by flagger name in the
+        returned bundle's ``star_flag_state``, to be filled frame by frame.
+        Cannot be combined with ``state_frames``. False (default) starts
+        nothing.
 
     Returns
     -------
@@ -1109,7 +1166,8 @@ def prepare_batch(
         frame): `prepare_batch` is the one caller that treats that as fatal.
         Also raised if a star flagger's ``prepare`` raises while building its
         state from ``state_frames``: the message names the flagger and the
-        original is chained as ``__cause__``. Also raised, before any frame is
+        original is chained as ``__cause__``; likewise if a flagger's ``start``
+        raises. Also raised, before any frame is
         walked, if the instrument's ``obs_time_zone`` is ``"local"`` and
         ``user_specific_metadata`` has no ``time_zone`` or one that names no
         zone.
@@ -1124,7 +1182,8 @@ def prepare_batch(
         If ``config.instrument_star_flags`` is True and the instrument names
         a star flagger that is not registered (see
         `~bandaid.instruments.star_flaggers_for`), or if
-        ``photometry_faint_mag_limit`` is not a finite number.
+        ``photometry_faint_mag_limit`` is not a finite number, or if
+        ``state_frames`` is given together with ``incremental_star_flags``.
 
     Notes
     -----
@@ -1187,7 +1246,9 @@ def prepare_batch(
     # Resolve the flagger names now, so a typo in star_flaggers fails the
     # batch before any frame is walked, even for a caller passing no state
     # frames.
-    flaggers = _batch_star_flaggers(config, instrument)
+    flaggers = _batch_star_flaggers(
+        config, instrument, state_frames, incremental_star_flags
+    )
 
     # A local-time instrument needs the observer's zone for every frame, so a
     # missing or unknown one fails the batch before any frame is walked rather
@@ -1383,11 +1444,15 @@ def prepare_batch(
         gaia_g=gaia_g,
         prep_file=prep_file,
         prep_metadata=prep_metadata,
-        star_flag_state=_star_flag_state(
-            flaggers,
-            state_frames,
-            (metadata["height"], metadata["width"]),
-            prep_metadata,
+        star_flag_state=(
+            _start_star_flag_builders(flaggers, prep_metadata)
+            if incremental_star_flags
+            else _star_flag_state(
+                flaggers,
+                state_frames,
+                (metadata["height"], metadata["width"]),
+                prep_metadata,
+            )
         ),
         g_cut=_batch_g_cut(
             config.centroid,
@@ -2334,8 +2399,9 @@ def process_frame(
     The frame is checked against the batch (`check_frame_consistency`),
     aligned and photometered (`process_one_image`), and reported ``skipped``
     for `NoUsableStarsError` when no star survives the quality cuts in any
-    filter. The default writer can still raise `StarListValidationError`
-    afterwards; a custom ``write_frame`` may raise any `FrameError`.
+    filter, keeping the diagnostics it computed. The default writer can still
+    raise `StarListValidationError` afterwards; a custom ``write_frame`` may
+    raise any `FrameError`.
 
     A ``skipped`` or ``error`` result keeps its error and traceback, but the
     traceback's frames are cleared and the loaded frame is dropped, so holding
@@ -2345,6 +2411,7 @@ def process_frame(
     name = str(file) if label is None else str(label)
     # Stays None for a frame that fails before its pointing offset is known.
     pointing_offset = None
+    qa = None
     try:
         if frame is None:
             frame = _load_frame(file)
@@ -2401,13 +2468,16 @@ def process_frame(
         pointing_offset = _float_or_none(
             getattr(exc, "pointing_offset", pointing_offset)
         )
+        skipped = qa_record_skipped(name, exc, pointing_offset=pointing_offset)
+        if qa is not None:
+            skipped = {**qa, "status": skipped["status"]}
         return FrameResult(
             file=name,
             outcome=FrameOutcome.SKIPPED,
             by_filter={},
             dropped_filters=(),
             error=exc,
-            qa=qa_record_skipped(name, exc, pointing_offset=pointing_offset),
+            qa=skipped,
             pointing_offset=pointing_offset,
             elapsed_s=time.perf_counter() - started,
         )
@@ -2447,6 +2517,81 @@ def process_frame(
         pointing_offset=pointing_offset,
         elapsed_s=time.perf_counter() - started,
     )
+
+
+def reflag_stars(by_filter, prep):
+    """
+    Re-flag a frame's stars from the batch's star-flag builders.
+
+    Parameters
+    ----------
+    by_filter : dict of {str: astropy.table.Table}
+        The frame's per-channel tables, as `process_frame` returned them.
+        Modified in place when every builder has an answer.
+    prep : BatchPrep
+        The batch's prep, made with ``incremental_star_flags=True``.
+
+    Returns
+    -------
+    bool
+        True when no builder is still waiting for frames: each has answered
+        and its flags are in the tables, or the prep holds none. False when a
+        builder has no answer yet, in which case no table was changed.
+
+    Notes
+    -----
+    A builder is a ``star_flag_state`` entry with a ``reflag`` method. It is
+    given the frame's centroids, gate columns and Bayer masks, with
+    ``raw=None``. Its per-channel flags are combined with OR and ORed into the
+    flagger's column of every table, L4 included, so existing True flags stay
+    and a star flagged in one channel is flagged in all.
+    """
+    tr = by_filter["TR"]
+    channels = prep.bayer_masks
+    inputs = StarFlagInputs(
+        raw=None,
+        centroids=np.column_stack([tr["x"], tr["y"]]),
+        bayer_masks=channels,
+        peak_count={c: np.asarray(by_filter[c]["peak_count"]) for c in channels},
+        bkgd_count={c: np.asarray(by_filter[c]["bkgd_count"]) for c in channels},
+        metadata=prep.prep_metadata,
+    )
+    answers = {}
+    for name, flagger in _active_star_flaggers(prep.config, prep.config.instrument):
+        builder = prep.star_flag_state.get(name)
+        if not hasattr(builder, "reflag"):
+            continue
+        flags = builder.reflag(inputs)
+        if flags is None:
+            return False
+        answers[flagger.column] = _combine_channel_flags(
+            name, flags, len(inputs.centroids)
+        )
+    for column, flags in answers.items():
+        for table in by_filter.values():
+            table[column] = np.asarray(table[column], dtype=bool) | flags
+    return True
+
+
+def finish_star_flags(prep):
+    """
+    Tell the batch's star-flag builders that no more frames are coming.
+
+    Parameters
+    ----------
+    prep : BatchPrep
+        The batch's prep, made with ``incremental_star_flags=True``.
+
+    Notes
+    -----
+    Calls ``finish`` on each ``star_flag_state`` entry that has one, so a
+    builder that has not yet answered answers from the frames it has seen, or
+    logs why it cannot. Call `reflag_stars` again afterwards for frames still
+    held.
+    """
+    for builder in prep.star_flag_state.values():
+        if hasattr(builder, "finish"):
+            builder.finish()
 
 
 def process_batch(
@@ -2595,9 +2740,11 @@ def process_batch(
                     logger.debug("%s: wrote %s", file, results[file])
                 except FrameError as exc:
                     _warn_frame_skip(file, exc)
-                    record = qa_record_skipped(
-                        file, exc, pointing_offset=result.pointing_offset
-                    )
+                    # The frame was photometered: keep its diagnostics.
+                    record = {
+                        **record,
+                        "status": qa_record_skipped(file, exc)["status"],
+                    }
             else:
                 results[file] = result.by_filter
         manifest_records.append(record)

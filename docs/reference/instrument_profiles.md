@@ -149,7 +149,8 @@ A flagger may build state once per batch from the first few raw frames of the
 batch (`n_state_frames`); `photometer_frames` and `bandaid process` read those
 frames for it. A `BatchPrep` built with `prepare_batch` without `state_frames`
 carries no state, and the flagger then runs without it (for the Seestar flag, no
-static list). Writing a flagger is
+static list). A flagger can instead build its state frame by frame as they
+arrive (see [API reference](api.md#running-a-batch)). Writing a flagger is
 covered in [Add a telescope](../howto/add_a_telescope.md#instrument-star-flags).
 
 ## Selection precedence
