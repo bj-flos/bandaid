@@ -190,6 +190,29 @@ def load_instrument(name):
     raise ValueError(msg)
 
 
+def _rules_overlap(rule, other):
+    """
+    Return whether one rule's regex matches the other's literal value.
+
+    Parameters
+    ----------
+    rule : HeaderMatchRule
+        One of the rules to compare.
+    other : HeaderMatchRule
+        The other rule.
+
+    Returns
+    -------
+    bool
+        True when exactly one is a regex, both read the same keyword, and the
+        regex matches the literal pattern.
+    """
+    if rule.regex == other.regex or rule.keyword.upper() != other.keyword.upper():
+        return False
+    pattern, literal = (rule, other) if rule.regex else (other, rule)
+    return pattern.matches({pattern.keyword: literal.pattern})
+
+
 def _rule_identity(rule):
     """
     Return a rule's normalised identity for conflict comparison.
@@ -333,11 +356,17 @@ def register_instrument(profile, *, replace=False):
             other = load_instrument(other_name)
             for other_rule in other.header_match:
                 identity = _rule_identity(other_rule)
-                if identity in new_rules:
+                clash = identity if identity in new_rules else None
+                # A regex that matches another rule's literal value is just as
+                # ambiguous. Two regexes are left to detection time.
+                for new_identity, new_rule in new_rules.items():
+                    if clash is None and _rules_overlap(new_rule, other_rule):
+                        clash = new_identity
+                if clash is not None:
                     msg = (
                         f"instrument {profile.name!r}'s header_match rule "
-                        f"{new_rules[identity].keyword}=="
-                        f"{new_rules[identity].pattern!r} conflicts with "
+                        f"{new_rules[clash].keyword}=="
+                        f"{new_rules[clash].pattern!r} conflicts with "
                         f"already-registered instrument {other_name!r}'s rule "
                         f"{other_rule.keyword}=={other_rule.pattern!r} -- "
                         "detect_instrument could never tell them apart"
