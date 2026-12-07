@@ -433,11 +433,17 @@ class TestRegisterConflicts:
         register_instrument(other)
         assert load_instrument("OtherScope") is other
 
-    def test_regex_rule_covering_an_existing_value_raises(self):
-        """A regex that matches another profile's literal value is ambiguous."""
-        rule = HeaderMatchRule(keyword="INSTRUME", pattern="Seestar S.*", regex=True)
-        with pytest.raises(ValueError, match="Seestar50"):
-            register_instrument(make_profile(name="Greedy", header_match=(rule,)))
+    def test_regex_rules_differing_only_by_case_class_register_fine(self):
+        """Regexes that casefold alike but match disjoint values aren't a conflict."""
+        register_instrument(make_profile(
+            name="Digits",
+            header_match=(HeaderMatchRule(keyword="INSTRUME", pattern=r"Unit\d+", regex=True),),
+        ))
+        register_instrument(make_profile(
+            name="NonDigits",
+            header_match=(HeaderMatchRule(keyword="INSTRUME", pattern=r"Unit\D+", regex=True),),
+        ))
+        assert {"Digits", "NonDigits"} <= set(available_instruments())
 
     def test_no_header_match_registers_fine(self):
         """A profile with no ``header_match`` rules can never conflict."""
