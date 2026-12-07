@@ -199,7 +199,7 @@ class TestAvailableInstruments:
         dropping a bundled ``meta_json_files/<name>/profile.json`` is a
         deliberate, reviewed change to this list rather than a silent one.
         """
-        assert set(available_instruments()) == {"Seestar50"}
+        assert set(available_instruments()) == {"Seestar50", "AlpacaSkySim"}
 
     def test_bundled_profiles_have_pairwise_disjoint_header_match_rules(self):
         """
