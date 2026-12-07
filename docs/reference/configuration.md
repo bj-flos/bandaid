@@ -32,7 +32,7 @@ Safe to set for any run.
 | `apertures`        | `annulus_width`          | `float`, `> 0`             | `3.0`    | Radial width of the background annulus in FWHM.                                                            |
 | `source_selection` | `contaminant_mag_offset` | `float`, `> 0`             | `3.0`    | Depth of the contaminant catalog below the profile's `photometry_faint_mag_limit`.                         |
 | `source_selection` | `min_snr`                | `float`, `>= 0`            | `2.0`    | Minimum SNR for a star to reach the output.                                                                |
-| `source_selection` | `gaia_row_limit`         | `int`, `>= 1`              | `10000`  | Base maximum rows the Gaia query returns (scaled with cone area).                                          |
+| `source_selection` | `gaia_row_limit`         | `int`, `>= 1`              | `10000`  | Maximum Gaia rows for a 0.74° cone; scaled with the queried cone area.                                     |
 | `drift`            | `drift_tolerance_fwhm`   | `float`, `> 0`             | `1.0`    | Maximum centroid drift in FWHM.                                                                            |
 | `drift`            | `drift_cap_pix`          | `float`, `> 0`             | `4.0`    | Absolute cap on centroid drift in pixels.                                                                  |
 | `centroid`         | `model_faint_positions`  | `bool`                     | `True`   | Faint stars take the projected position plus a per-frame plane; `False` centroids every star with the CNN. |

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The QA manifest row of a frame skipped after it was measured now keeps the
     frame's diagnostics instead of blanks (#160).
+- `source_selection.gaia_row_limit` now counts rows for a 0.74° cone and is
+    scaled with the area of the queried cone, field radius included. The
+    Seestar50's limit is unchanged; a wider field gets more rows and a narrower
+    one fewer.
 - photutils 3.1.1 is now the minimum version. 3.1 is the first release with
     the compiled sigma-clipped `ApertureStats` (about 26 % less time per frame,
     output differs only at the last bit) and 3.1.1 the first available on

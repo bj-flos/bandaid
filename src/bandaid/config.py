@@ -157,9 +157,10 @@ class SourceSelectionConfig(BaseModel, frozen=True):
         `~bandaid.photometry.good_star_mask`). Must be finite and non-negative;
         ``0`` is the fully permissive floor (no star is dropped on SNR alone).
     gaia_row_limit : int
-        Base maximum number of rows the Gaia query may return for an unwidened
-        field. It is scaled up with the cone area when ``cone_radius_margin``
-        widens the query. A query that hits the limit is checked for
+        Maximum number of rows the Gaia query may return for a cone of radius
+        0.74 degrees (the Seestar S50's field). It is scaled with the area of
+        the queried cone, ``fov_rad`` plus ``cone_radius_margin``. A query that
+        hits the limit is checked for
         truncation: a warning when only contaminant-depth stars are lost, an
         error when target-depth stars are lost. Must be ``>= 1``.
     """
